@@ -57,10 +57,64 @@ export async function GetEstimateFromSina(code: string, dataSource: 2 | 3 = 2) {
   }
 }
 
+// 新浪基金批量估值（hq.sinajs.cn，GBK 编码，一次请求可拿到多只基金的盘中估值）
+// var hq_str_fu_003095="名称,15:14:00,估算净值,昨日净值,累计净值,?,估算涨幅,2026-12-01,估算净值2,估算涨幅2";
+// 天天基金批量接口对主动型基金已不再返回 GSZ/GSZZL（为 null），这里作为估值的主要补充来源。
+export async function GetEstimatesFromSina(codes: string[]) {
+  const list = codes.filter(Boolean);
+  if (!list.length) {
+    return [] as Fund.ResponseItem[];
+  }
+  try {
+    const { body } = await request(`https://hq.sinajs.cn/list=${list.map((code) => `fu_${code}`).join(',')}`, {
+      headers: {
+        'Referer': 'https://finance.sina.com.cn/',
+        'User-Agent': 'Mozilla/5.0',
+      },
+      responseType: 'arraybuffer',
+    });
+    if (!body) {
+      return [] as Fund.ResponseItem[];
+    }
+
+    // 返回内容是 GBK 编码，名称直接用 utf-8 解码会乱码
+    const text = new TextDecoder('gbk').decode(new Uint8Array(body));
+
+    return text.split('\n').reduce((result, line) => {
+      const matched = line.match(/hq_str_fu_(\d{6})="([^"]*)"/);
+      if (!matched) {
+        return result;
+      }
+      const [, fundcode, content] = matched;
+      // 名称,时间,估算净值,昨日净值,累计净值,估算收益额,估算涨幅,日期,估算净值2,估算涨幅2
+      const [name, time, gsz, dwjz, , , gszzl, date] = content.split(',');
+      // 货币基金等没有估值时是空串
+      if (!gsz || !gszzl || !date) {
+        return result;
+      }
+      if (!Number.isFinite(Number(gsz)) || !Number.isFinite(Number(gszzl))) {
+        return result;
+      }
+      result.push({
+        fundcode,
+        name,
+        gsz,
+        dwjz: Number.isFinite(Number(dwjz)) ? dwjz : '',
+        gszzl,
+        gztime: time ? `${date} ${time.slice(0, 5)}` : date,
+        estimateSource: 'sina',
+      });
+      return result;
+    }, [] as Fund.ResponseItem[]);
+  } catch (error) {
+    return [] as Fund.ResponseItem[];
+  }
+}
+
 // 天天基金新版批量估值接口（fundgz 旧接口已于 2026-07 下线）
 // GET https://fundcomapi.tiantianfunds.com/mm/newCore/FundValuationLast?FCODES=161725,320007&FIELDS=...
 export async function GetValuationsFromEastmoney(codes: string[]) {
-  const FIELDS = 'FCODE,SHORTNAME,GSZZL,GZTIME,GSZ,NAV,PDATE';
+  const FIELDS = 'FCODE,SHORTNAME,FUNDTYPE,NAVCHGRT,GSZZL,GZTIME,GSZ,NAV,PDATE';
   const hosts = ['https://fundcomapi.tiantianfunds.com', 'https://fundcomapi.eastmoney.com'];
   const list = codes.filter(Boolean);
 
@@ -70,6 +124,8 @@ export async function GetValuationsFromEastmoney(codes: string[]) {
         data: {
           FCODE: string;
           SHORTNAME: string;
+          FUNDTYPE: string | null;
+          NAVCHGRT: number | null;
           GSZ: number | null;
           GSZZL: number | null;
           GZTIME: string | null;
@@ -89,16 +145,25 @@ export async function GetValuationsFromEastmoney(codes: string[]) {
         responseType: 'json',
       });
       if (Array.isArray(body?.data) && body.data.length) {
-        return body.data.map((item) => ({
-          fundcode: item.FCODE,
-          name: item.SHORTNAME,
-          // 主动型基金数据侧不再提供估值时 GSZ/GSZZL/GZTIME 为 null，保留净值信息
-          gsz: item.GSZ === null || item.GSZ === undefined ? String(item.NAV ?? '') : String(item.GSZ),
-          gszzl: item.GSZZL === null || item.GSZZL === undefined ? '' : String(item.GSZZL),
-          gztime: item.GZTIME || '',
-          dwjz: item.NAV === null || item.NAV === undefined ? '' : String(item.NAV),
-          jzrq: item.PDATE || '',
-        })) as Fund.ResponseItem[];
+        return body.data.map((item) => {
+          const nav = item.NAV === null || item.NAV === undefined ? '' : String(item.NAV);
+          // FUNDTYPE 005 是货币型，NAV 字段返回的是「万份收益」而不是单位净值
+          const isCurrency = item.FUNDTYPE === '005';
+          return {
+            fundcode: item.FCODE,
+            name: item.SHORTNAME,
+            // 主动型基金数据侧不再提供估值时 GSZ/GSZZL/GZTIME 为 null，保留净值信息
+            gsz: isCurrency ? '1.0000' : item.GSZ === null || item.GSZ === undefined ? nav : String(item.GSZ),
+            gszzl: item.GSZZL === null || item.GSZZL === undefined ? '' : String(item.GSZZL),
+            gztime: item.GZTIME || '',
+            dwjz: isCurrency ? '1.0000' : nav,
+            jzrq: item.PDATE || '',
+            // 货币基金的单位净值恒为 1，持有金额/收益要按 1 计算
+            isCurrency,
+            // 最近一个交易日公布的涨跌幅（百分比）
+            navchgrt: item.NAVCHGRT === null || item.NAVCHGRT === undefined ? '' : String(item.NAVCHGRT),
+          };
+        }) as (Fund.ResponseItem & { isCurrency?: boolean; navchgrt?: string })[];
       }
     } catch (error) {
       // 换备用域名

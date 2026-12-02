@@ -105,16 +105,35 @@ const FundRow: React.FC<RowProps> = (props) => {
             <span>{calcFundResult.dwjz}</span>
             {!!calcFundResult.jzrq && <span>（{calcFundResult.jzrq}）</span>}
           </section>
+          {calcFundResult.hasEstimate && (
+            <section>
+              <span>估算净值：</span>
+              <span>{calcFundResult.gsz}</span>
+              {!!calcFundResult.gztime && <span className={styles.estimateHint}>（{calcFundResult.gztime.slice(5)}）</span>}
+            </section>
+          )}
+          {isFix && calcFundResult.prevDwjz && (
+            <section>
+              <span>昨日净值：</span>
+              <span>{Number(calcFundResult.prevDwjz).toFixed(4)}</span>
+            </section>
+          )}
           {!hasToday && (
             <section className={styles.fullRow}>
               <span>今日数据：</span>
-              <span className={styles.estimateHint}>未开市 / 今日暂无估值</span>
+              <span className={styles.estimateHint}>暂无净值 / 估值数据</span>
             </section>
           )}
-          {fund.estimateSource === 'sina' && (
+          {calcFundResult.isLatestDay && (
+            <section className={styles.fullRow}>
+              <span>数据说明：</span>
+              <span className={styles.estimateHint}>今日暂无估值，显示 {calcFundResult.jzrq} 净值数据</span>
+            </section>
+          )}
+          {calcFundResult.hasEstimate && (
             <section className={styles.fullRow}>
               <span>估值来源：</span>
-              <span className={styles.estimateHint}>新浪财经</span>
+              <span className={styles.estimateHint}>{fund.estimateSource === 'sina' ? '新浪财经' : '天天基金'}</span>
             </section>
           )}
           <section>

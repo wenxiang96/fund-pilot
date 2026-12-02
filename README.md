@@ -99,7 +99,7 @@ src/
 ├── preload/              # 预加载脚本（contextBridge 暴露 contextModules）
 ├── renderer/
 │   ├── components/       # 视图与通用组件（FundView / ZindexView / QuotationView / StockView / CoinView ...）
-│   ├── services/         # 数据源请求实现（天天基金、东方财富、腾讯、CoinGecko ...）
+│   ├── services/         # 数据源请求实现（天天基金、新浪、东方财富、腾讯、CoinGecko ...）
 │   ├── helpers/          # 收益计算、排序等纯逻辑
 │   ├── store/            # Redux Toolkit slices 与 listeners
 │   ├── utils/            # hooks、请求封装、格式化
@@ -111,7 +111,7 @@ src/
 
 ## 数据源
 
-- 基金：天天基金 / 蚂蚁基金 / 同花顺爱基金 / 腾讯证券
+- 基金：天天基金（净值 / 指数估值）、新浪财经（主动型基金盘中估值）/ 蚂蚁基金 / 同花顺爱基金 / 腾讯证券
 - 行情：东方财富（指数、板块、股票、资金流、龙虎榜）
 - 货币：CoinGecko、CoinCap
 - 新闻：东方财富、股吧

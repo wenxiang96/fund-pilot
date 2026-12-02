@@ -14,20 +14,42 @@ export function GetFundConfig(walletCode: string, walletsConfig: Wallet.SettingI
 }
 
 /**
- * 今日是否已有净值/估值（未开市、非交易日、数据源未更新时为 false）
- * 只依赖行情字段，与持仓配置无关。
+ * 统一成 MM-DD，兼容 '2026-10-20' / '10-20' / '2026-10-20 15:00' 两种写法
+ */
+export function ToMMDD(raw?: string) {
+  const value = (raw || '').trim();
+  if (!value) {
+    return '';
+  }
+  const matched = value.match(/(?:\d{4}-)?(\d{1,2})-(\d{1,2})/);
+  return matched ? `${matched[1].padStart(2, '0')}-${matched[2].padStart(2, '0')}` : '';
+}
+
+/**
+ * 是否有可展示的净值数据（今日估值 / 已公布净值）。
+ * 原版不做「未开市就隐藏」的处理：没有今日估值时展示最近一个已公布净值日的数据。
  */
 export function HasTodayData(fund: Fund.ResponseItem & Fund.FixData) {
-  const today = dayjs().format('MM-DD');
-  if (fund.fixDate && fund.fixDate === today) {
+  const fixDate = ToMMDD(fund.fixDate) || ToMMDD(fund.jzrq);
+  if (fixDate) {
     return true;
   }
-  return (
-    isEstimateToday(fund) &&
-    Utils.NotEmpty(fund.gsz) &&
-    fund.gsz !== '' &&
-    Number.isFinite(Number(fund.gsz))
-  );
+  return !!isValidEstimate(fund);
+}
+
+/**
+ * 数据源是否给出了有效的盘中估值（只校验字段是否完整，是否是今天的由 CalcFund 判断）
+ */
+export function isValidEstimate(fund: Fund.ResponseItem) {
+  const raw = (fund.gztime || '').trim();
+  // 数据源用 "2026-暂无估值" 这类占位值
+  if (!raw || !/\d{2}:\d{2}/.test(raw)) {
+    return false;
+  }
+  if (!Utils.NotEmpty(fund.gszzl) || fund.gszzl === '' || !Number.isFinite(Number(fund.gszzl))) {
+    return false;
+  }
+  return !!fund.gsz && fund.gsz !== '' && Number.isFinite(Number(fund.gsz));
 }
 
 /**
@@ -69,7 +91,9 @@ export function GetFundConfigMaps(codes: string[], walletsConfig: Wallet.Setting
 
 export async function GetFixFunds(funds: (Fund.ResponseItem & Fund.FixData)[]) {
   const collectors = funds
-    .filter(({ fixDate, gztime }) => !fixDate || fixDate !== gztime?.slice(5, 10))
+    // 批量接口已经给出最新净值 + 当日涨跌幅的基金不用再爬页面；
+    // 只有还没拿到最新净值（如货币基金/批量接口缺字段）的才补抓
+    .filter(({ fixDate, jzrq }) => ToMMDD(fixDate) !== ToMMDD(jzrq))
     .map(
       ({ fundcode }) =>
         () =>
@@ -79,56 +103,125 @@ export async function GetFixFunds(funds: (Fund.ResponseItem & Fund.FixData)[]) {
   return list.filter(Utils.NotEmpty);
 }
 
+/**
+ * 天天基金批量接口同时返回净值日期(PDATE) 与当日涨跌幅(NAVCHGRT)：
+ * 直接生成该净值日的 fix 数据，避免再逐只抓取基金页面。
+ * 未开市时 CalcFund 会拿这份数据按原版展示「最近一个净值日」的收益。
+ */
+function applyLatestFix(fund: Fund.ResponseItem & Fund.FixData & { navchgrt?: string }) {
+  const jzrq = ToMMDD(fund.jzrq);
+  if (!jzrq) {
+    return;
+  }
+  const navchgrt = fund.navchgrt;
+  if (navchgrt === undefined || navchgrt === '' || !Number.isFinite(Number(navchgrt))) {
+    return;
+  }
+  if (!fund.dwjz || !Number.isFinite(Number(fund.dwjz))) {
+    return;
+  }
+  fund.fixDate = jzrq;
+  fund.fixDwjz = fund.dwjz;
+  fund.fixZzl = String(navchgrt);
+}
+
 export async function GetFunds(config: Fund.SettingItem[], fundApiTypeSetting: Enums.FundApiType) {
-  // 天天基金新版批量估值接口：一次请求拿全部分组的实时估值，避免逐只请求
-  if ((fundApiTypeSetting === Enums.FundApiType.Eastmoney || fundApiTypeSetting === Enums.FundApiType.Sina) && config.length) {
-    const codes = config.map(({ code }) => code).filter(Boolean);
-    const valuations = await Services.Fund.GetValuationsFromEastmoney(codes);
-    if (valuations.length) {
-      const valuationMap = Utils.GetCodeMap(valuations, 'fundcode');
-      const resolved = config.map(({ code }) => valuationMap[code]).filter(Utils.NotEmpty);
+  const codes = config.map(({ code }) => code).filter(Boolean);
 
-      // 数据源未提供盘中估值时，仅降级到新浪估值（不使用重仓股推算）
-      const missingEstimate = resolved.filter((fund) => !fund.gszzl);
-      if (missingEstimate.length) {
-        const sinaList = await Adapter.ChokeGroupAdapter(
-          missingEstimate.map((fund) => () => Services.Fund.GetEstimateFromSina(fund.fundcode!, 2)),
-          3,
-          300
-        );
-        missingEstimate.forEach((fund, index) => {
-          const result = sinaList[index];
-          if (result) {
-            fund.gsz = result.gsz;
-            fund.gszzl = result.gszzl;
-            fund.gztime = result.gztime || dayjs().format('YYYY-MM-DD HH:mm');
-            fund.estimateSource = 'sina';
-          }
-        });
-      }
+  // 天天基金批量估值接口：一次请求拿全部基金的净值信息（主动型基金已不再返回盘中估值）
+  // 新浪批量估值接口：一次请求拿全部基金的盘中估值，两个接口并行
+  if ((fundApiTypeSetting === Enums.FundApiType.Eastmoney || fundApiTypeSetting === Enums.FundApiType.Sina) && codes.length) {
+    const [valuations, batchSinaEstimates] = await Promise.all([
+      Services.Fund.GetValuationsFromEastmoney(codes),
+      Services.Fund.GetEstimatesFromSina(codes),
+    ]);
 
-      // 估值日期/时间必须是今天的，否则说明数据源还是上一交易日的收盘估值，
-      // 一律清掉，交给 CalcFund 当作「今日无数据」处理
-      resolved.forEach((fund) => {
-        if (!isEstimateToday(fund)) {
-          fund.gszzl = '';
-          fund.gztime = '';
-          fund.estimateSource = undefined;
-        }
-      });
-
-      // 批量接口完全没返回的基金再逐只兜底
-      const missing = config.filter(({ code }) => !valuationMap[code]).map(({ code }) => code);
-      if (missing.length) {
-        const fallback = await Adapter.ChokeGroupAdapter(
-          missing.map((code) => () => GetFund(code, fundApiTypeSetting)),
-          3,
-          300
-        );
-        return [...resolved, ...fallback.filter(Utils.NotEmpty)];
-      }
-      return resolved;
+    // 新浪批量接口不可用时退回逐只请求（两个接口域名不同，可能只有一个能访问）
+    let sinaEstimates = batchSinaEstimates;
+    if (!sinaEstimates.length && codes.length) {
+      const estimates = await Adapter.ChokeGroupAdapter(
+        codes.map(
+          (code) =>
+            async (): Promise<Fund.ResponseItem | undefined> => {
+              const estimate = await Services.Fund.GetEstimateFromSina(code, 2);
+              if (!estimate) {
+                return undefined;
+              }
+              return {
+                fundcode: code,
+                gsz: estimate.gsz,
+                gszzl: estimate.gszzl,
+                gztime: estimate.gztime,
+                estimateSource: 'sina',
+              };
+            }
+        ),
+        3,
+        100
+      );
+      sinaEstimates = estimates.filter(Utils.NotEmpty);
     }
+
+    const valuationMap = Utils.GetCodeMap(valuations, 'fundcode');
+    const sinaMap = Utils.GetCodeMap(sinaEstimates, 'fundcode');
+    const resolvedMap: Record<string, Fund.ResponseItem & Fund.FixData> = {};
+    const missing: string[] = [];
+
+    codes.forEach((code) => {
+      const valuation = valuationMap[code];
+      const sina = sinaMap[code];
+      if (!valuation && !sina) {
+        missing.push(code);
+        return;
+      }
+
+      const fund: Fund.ResponseItem & Fund.FixData & { navchgrt?: string } = {
+        // 保留天天基金返回的 isCurrency / navchgrt 等字段
+        ...(valuation || {}),
+        fundcode: code,
+        name: valuation?.name || sina?.name || '',
+        dwjz: valuation?.dwjz || sina?.dwjz || '',
+        jzrq: valuation?.jzrq || '',
+        gsz: valuation?.gsz || '',
+        gszzl: valuation?.gszzl || '',
+        gztime: valuation?.gztime || '',
+      };
+
+      // 估值来源：天天基金优先，其次新浪；是否属于今天由 CalcFund 判断
+      const estimate = valuation && isValidEstimate(valuation) ? valuation : sina && isValidEstimate(sina) ? sina : undefined;
+      if (estimate) {
+        fund.gsz = estimate.gsz!;
+        fund.gszzl = estimate.gszzl;
+        fund.gztime = estimate.gztime || '';
+        fund.estimateSource = estimate === valuation ? 'eastmoney' : 'sina';
+      } else {
+        fund.gszzl = '';
+        fund.gztime = '';
+        fund.estimateSource = undefined;
+      }
+
+      // 没有估值时估算值退回最新净值，避免 UI 显示上一交易日的旧估值
+      fund.gsz = fund.gsz || fund.dwjz || '';
+
+      // 最近公布净值日的数据（净值 + 当日涨跌幅），未开市时按原版展示它
+      applyLatestFix(fund);
+      resolvedMap[code] = fund;
+    });
+
+    // 两个批量接口都没有返回的基金再逐只兜底
+    if (missing.length) {
+      const fallback = await Adapter.ChokeGroupAdapter(
+        missing.map((code) => () => GetFund(code, fundApiTypeSetting)),
+        3,
+        300
+      );
+      fallback.filter(Utils.NotEmpty).forEach((fund) => {
+        resolvedMap[fund.fundcode!] = fund;
+      });
+    }
+
+    // 按配置顺序返回
+    return codes.map((code) => resolvedMap[code]).filter(Utils.NotEmpty);
   }
 
   const collectors = config.map(
@@ -202,42 +295,39 @@ export function CalcFund(fund: Fund.ResponseItem & Fund.FixData, codeMap: Fund.C
   const memo = config?.memo;
 
   // 统一成 MM-DD 再比较，避免 2026-10-20 / 10-20 两种写法
-  const toMMDD = (raw?: string) => {
-    const value = (raw || '').trim();
-    if (!value) {
-      return '';
-    }
-    const full = value.match(/(?:\d{4}-)?(\d{1,2})-(\d{1,2})/);
-    return full ? `${full[1].padStart(2, '0')}-${full[2].padStart(2, '0')}` : '';
-  };
-
   const today = dayjs().format('MM-DD');
-  const gzrq = toMMDD(fund.gztime); // 估值所属日期
-  const jzrq = toMMDD(fund.jzrq); // 最近公布净值日期
+  // 最近公布净值日期（天天基金批量接口的 PDATE / 页面 .fix_date）
+  const navDate = ToMMDD(fund.jzrq);
+  const fixDate = ToMMDD(fund.fixDate) || navDate;
+  const estimateDate = ToMMDD(fund.gztime);
 
-  // 只有「今天的」净值/估值才参与当日盈亏计算，否则未开市/非交易日会
-  // 把上一交易日的数据算成今日盈亏（刷新后未开市也显示当日盈亏的根因）
-  const isFix = !!fund.fixDate && fund.fixDate === today;
+  // 今日净值已公布
+  const isFixToday = !!fixDate && fixDate === today && !!fund.fixDwjz;
+  // 今日盘中估值（数据源给的是今天的估值）
   const hasEstimate =
-    !isFix &&
-    isEstimateToday(fund) &&
+    !isFixToday &&
+    estimateDate === today &&
     Utils.NotEmpty(fund.gsz) &&
     fund.gsz !== '' &&
     Number.isFinite(Number(fund.gsz));
+  // 未开市/非交易日：没有今日数据时，按原版展示最近一个已公布净值日的实际数据
+  const isLatestDay = !isFixToday && !hasEstimate && !!fixDate && !!fund.fixDwjz;
+  // isFix：展示的是「已公布净值」而不是盘中估值
+  const isFix = isFixToday || isLatestDay;
   const hasTodayData = isFix || hasEstimate;
 
   // 最新净值（用于持有金额、持有收益）
-  const dwjz = isFix ? fund.fixDwjz! : fund.dwjz!;
+  const dwjz = isFix ? fund.fixDwjz! : fund.dwjz || fund.gsz || '';
   // 今日盈亏的比较基准：上一交易日净值
   const prevDwjz = (() => {
     if (!isFix) {
       return fund.dwjz!;
     }
-    // 今日净值已公布：数据源的 dwjz 可能已经是今日净值，用今日涨幅反推昨日净值
+    // 已公布净值日：用当日涨跌幅反推前一日净值
     const zzl = Number(fund.fixZzl);
-    const navIsToday = jzrq === today || (fund.dwjz && Number(fund.dwjz) === Number(fund.fixDwjz));
-    if (navIsToday && Number.isFinite(zzl) && zzl !== 0) {
-      return NP.divide(fund.fixDwjz!, NP.plus(1, NP.divide(zzl, 100)));
+    if (Number.isFinite(zzl) && zzl !== 0) {
+      // 保留 4 位小数，避免长尾小数传到收益计算里
+      return Number(NP.divide(fund.fixDwjz!, NP.plus(1, NP.divide(zzl, 100))).toFixed(4));
     }
     return fund.dwjz || fund.fixDwjz!;
   })();
@@ -249,11 +339,16 @@ export function CalcFund(fund: Fund.ResponseItem & Fund.FixData, codeMap: Fund.C
   const gszz = NP.times(gsz!, cyfe);
   const cyje = NP.times(dwjz!, cyfe);
   const cbje = cbj && NP.times(cbj, cyfe);
-  const cysyl = cbj && NP.divide(NP.minus(dwjz, cbj), cbj, 0.01);
+  // 持有收益率（百分比，例如 12.03）：原版用 NP.divide(a, b, 0.01) 换算成百分比，
+  // 这里显式 *100 并保留 4 位小数，避免 number-precision 的长尾小数进到排序/展示里
+  const cysyl = cbj && cbj > 0 ? Number((((Number(dwjz) - cbj) / cbj) * 100).toFixed(4)) : undefined;
   const cysy = cbj && NP.times(NP.minus(dwjz, cbj), cyfe);
-  // 估算收益率：无当日数据时留空，避免 UI 显示上一交易日的涨跌
+  // 估算收益率：已公布净值日用当日涨跌幅，否则用盘中估值
   const gszzl = isFix ? fund.fixZzl : hasEstimate ? fund.gszzl : '';
-  const gscysyl = cbj && cbj > 0 ? (isFix ? cysyl?.toFixed(2) : hasEstimate ? (Number(cysyl) + Number(gszzl)).toFixed(2) : '') : '';
+  // 估算持有收益率：直接用估算净值算。原版是「持有收益率 + 估算涨幅」，
+  // 收益率差较大时（如持有 +23% 遇上当日 -2%）会多算/少算 0.5 个百分点以上
+  const gscysyl =
+    cbj && cbj > 0 && hasTodayData ? (((Number(gsz) - cbj) / cbj) * 100).toFixed(2) : '';
   // cyfe: number; // 持有份额
   // bjz: number; // 比较值
   // jrsygz: number; // 今日收益估值
@@ -271,15 +366,17 @@ export function CalcFund(fund: Fund.ResponseItem & Fund.FixData, codeMap: Fund.C
     bjz, // 比较值
     jrsygz, // 今日收益估值
     gszz, // 估算
-    isFix, // 今日净值是否已公布
+    isFix, // 是否展示已公布净值
+    isFixToday, // 今日净值是否已公布
+    isLatestDay, // 是否在展示最近一个已公布净值日的数据（未开市/非交易日）
     hasEstimate, // 今日是否有盘中估值
-    hasTodayData, // 今日是否有数据（净值或估值）
+    hasTodayData, // 是否有可展示数据（今日估值或已公布净值）
     gsz, // 估算值（最新）
     dwjz, // 单位净值（最新）
     prevDwjz, // 上一交易日净值（今日盈亏基准）
     gszzl, // 估算收益率
     gscysyl, // 估算持有收益率
-    jzrq: isFix ? fund.fixDate : jzrq, // 净值日期
+    jzrq: isFix ? fixDate : navDate, // 净值日期
   };
 }
 
