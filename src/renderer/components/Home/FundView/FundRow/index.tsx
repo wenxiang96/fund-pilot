@@ -108,7 +108,7 @@ const FundRow: React.FC<RowProps> = (props) => {
           {calcFundResult.hasEstimate && (
             <section>
               <span>估算净值：</span>
-              <span>{calcFundResult.gsz}</span>
+              <span>{Number.isFinite(Number(calcFundResult.gsz)) ? Number(calcFundResult.gsz).toFixed(2) : calcFundResult.gsz}</span>
               {!!calcFundResult.gztime && <span className={styles.estimateHint}>（{calcFundResult.gztime.slice(5)}）</span>}
             </section>
           )}

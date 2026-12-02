@@ -95,12 +95,14 @@ export async function GetEstimatesFromSina(codes: string[]) {
       if (!Number.isFinite(Number(gsz)) || !Number.isFinite(Number(gszzl))) {
         return result;
       }
+      // 新浪批量接口的涨幅是 4 位小数，统一成 2 位（与天天基金一致）
+      const rate = Number(gszzl);
       result.push({
         fundcode,
         name,
         gsz,
         dwjz: Number.isFinite(Number(dwjz)) ? dwjz : '',
-        gszzl,
+        gszzl: Math.abs(rate) < 0.005 ? '0.00' : rate.toFixed(2),
         gztime: time ? `${date} ${time.slice(0, 5)}` : date,
         estimateSource: 'sina',
       });
